@@ -31,6 +31,7 @@ cached COO representation cannot bypass CSRToCOO.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import gc
 import hashlib
 import json
@@ -592,6 +593,10 @@ class TestCSRToCOONPU(unittest.TestCase):
         """Compare graph API values and cache transitions with the old route."""
         from dgl import heterograph_index as hgi
 
+        def disable_graph_route():
+            return (mock.patch.object(hgi, "_csr_to_coo_npu_graph", return_value=None)
+                    if hasattr(hgi, "_csr_to_coo_npu_graph") else nullcontext())
+
         case = CSRCase("graph_contract", 17, 13, 113, (False, True),
                        row_pattern="hub_middle", data_pattern="random")
         for dtype in ID_DTYPES:
@@ -611,8 +616,7 @@ class TestCSRToCOONPU(unittest.TestCase):
                             return graph.formats("coo") if storage == "coo" else graph
 
                         actual_graph = make_graph()
-                        with mock.patch.object(hgi, "_csr_to_coo_npu_graph",
-                                               return_value=None):
+                        with disable_graph_route():
                             reference_graph = make_graph()
                         self.assertEqual(actual_graph.formats(),
                                          reference_graph.formats())
@@ -625,8 +629,7 @@ class TestCSRToCOONPU(unittest.TestCase):
                                     form="all", etype=CANONICAL_ETYPE,
                                     order="eid" if operation == "eid" else None)
                             actual = invoke(actual_graph)
-                            with mock.patch.object(hgi, "_csr_to_coo_npu_graph",
-                                                   return_value=None):
+                            with disable_graph_route():
                                 expected = invoke(reference_graph)
                             for i, (value, reference) in enumerate(zip(actual, expected)):
                                 _assert_same_tensor(f"{storage}/{operation}/{i}",
@@ -635,8 +638,7 @@ class TestCSRToCOONPU(unittest.TestCase):
                                              reference_graph.formats())
                         actual = actual_graph._graph.adjacency_matrix_tensors(
                             0, True, "coo")
-                        with mock.patch.object(hgi, "_csr_to_coo_npu_graph",
-                                               return_value=None):
+                        with disable_graph_route():
                             expected = reference_graph._graph.adjacency_matrix_tensors(
                                 0, True, "coo")
                         self.assertEqual(actual[:2], expected[:2])
@@ -645,9 +647,10 @@ class TestCSRToCOONPU(unittest.TestCase):
                         if storage == "csr":
                             restricted = make_graph().formats("csr")
                             before = restricted.formats()
-                            converted = hgi._csr_to_coo_npu_graph(
-                                restricted._graph, 0, True)
-                            self.assertIsNone(converted)
+                            if hasattr(hgi, "_csr_to_coo_npu_graph"):
+                                converted = hgi._csr_to_coo_npu_graph(
+                                    restricted._graph, 0, True)
+                                self.assertIsNone(converted)
                             self.assertEqual(restricted.formats(), before)
 
     @unittest.skipUnless(NPU_AVAILABLE, "Ascend NPU is required")

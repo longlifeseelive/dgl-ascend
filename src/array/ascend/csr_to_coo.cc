@@ -1,6 +1,7 @@
 // DGL入口负责取得CSR和分配输出，设备端负责展开行号及按边编号写回。
 #include "../array_op.h"
 #include <dgl/array.h>
+#include <dmlc/logging.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -18,11 +19,10 @@ namespace dgl::runtime {
 aclrtStream getCurrentAscendStream();
 }
 #endif
-namespace dgl::aten::impl::csr_host {
+namespace dgl::aten::impl::csr_to_coo_host {
 constexpr int64_t kPrefixBytes = 512;
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
-// 把外部内存描述为一维 DGL 数组，实际内存所有权在调用方。
-inline std::unique_ptr<NDArray::Container> VectorContainer(
+std::unique_ptr<NDArray::Container> VectorContainer(
     void* data, int64_t size, DGLDataType dtype, DGLContext ctx) {
   auto c = std::make_unique<NDArray::Container>();
   c->dl_tensor.data = data;
@@ -32,8 +32,7 @@ inline std::unique_ptr<NDArray::Container> VectorContainer(
   c->dl_tensor.shape = new int64_t[1]{size};
   return c;
 }
-// 借用 Torch 张量的数据指针，销毁视图时只释放数组描述。
-inline NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
+NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
   auto c = VectorContainer(tensor.data_ptr(), tensor.numel(),
                            {code, static_cast<uint8_t>(8 * tensor.element_size()), 1},
                            {kDGLAscend, tensor.device().index()});
@@ -43,8 +42,7 @@ inline NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
   };
   return NDArray(c.release());
 }
-// 为输出张量预留对齐前缀，供设备端按对齐单元写回。
-inline at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
+at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
                             int64_t element_bytes, const char* op) {
   const int64_t offset = kPrefixBytes / element_bytes;
   TORCH_CHECK(size <= std::numeric_limits<int64_t>::max() - offset,
@@ -53,15 +51,13 @@ inline at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
   tensor.unsafeGetTensorImpl()->set_sizes_and_strides(c10::IntArrayRef{size}, {1}, offset);
   return tensor;
 }
-// 从图句柄取得 DGL 图对象。
-inline HeteroGraphPtr GraphOwner(int64_t handle) {
+HeteroGraphPtr GraphOwner(int64_t handle) {
   if (!handle) return {};
   const auto* holder = reinterpret_cast<const std::shared_ptr<runtime::Object>*>(
       static_cast<uintptr_t>(handle));
   return std::dynamic_pointer_cast<BaseHeteroGraph>(*holder);
 }
-// 取得指定边类型的关系图，非法类型返回空。
-inline std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
+std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
                                            int64_t etype) {
   if (!graph || etype < 0 || static_cast<uint64_t>(etype) >= graph->NumEdgeTypes()) return {};
   if (auto unit = std::dynamic_pointer_cast<UnitGraph>(graph)) return unit;
@@ -72,8 +68,7 @@ inline std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
   return {};
 }
 #endif
-// 在目标 NPU 分配带对齐前缀的 DGL 数组。
-inline NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
+NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
   const c10::Device device(c10::DeviceType::PrivateUse1, ctx.device_id);
   auto* allocator = c10_npu::NPUCachingAllocator::get();
@@ -97,12 +92,10 @@ inline NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
 #endif
 }
 #ifdef DGL_USE_ASCEND
-// 计算 DGL 数组考虑字节偏移后的设备地址。
-inline void* Data(const NDArray& array) {
+void* Data(const NDArray& array) {
   return array->byte_offset ? static_cast<char*>(array->data) + array->byte_offset : array->data;
 }
-// 切换到数据所在设备并使用当前 NPU 流。
-inline aclrtStream CurrentStream(DGLContext ctx) {
+aclrtStream CurrentStream(DGLContext ctx) {
   int32_t device = -1;
   CHECK_EQ(aclrtGetDevice(&device), ACL_SUCCESS);
   if (device != ctx.device_id) {
@@ -110,7 +103,6 @@ inline aclrtStream CurrentStream(DGLContext ctx) {
   }
   return runtime::getCurrentAscendStream();
 }
-// 异常退出时等待未完成的设备工作。
 struct StreamFence {
   aclrtStream stream;
   bool pending;
@@ -122,26 +114,6 @@ struct StreamFence {
     pending = false;
   }
 };
-// 缓存设备向量核数，设备查询失败时采用保守值。
-inline int64_t VectorCores(DGLContext ctx) {
-  static thread_local int device = -1;
-  static thread_local int64_t cores = 40;
-  if (device != ctx.device_id) {
-    if (aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores) !=
-            ACL_SUCCESS || cores <= 0) {
-      cores = 40;
-    }
-    device = ctx.device_id;
-  }
-  return cores;
-}
-// 按工作量和可用向量核数决定启动核数。
-inline uint32_t BlockCount(DGLContext ctx, uint64_t work, uint32_t grain,
-                           uint32_t limit = 4096) {
-  const int64_t reported = VectorCores(ctx);
-  const uint32_t cores = std::min<int64_t>(limit, reported > 4096 ? 40 : reported);
-  return static_cast<uint32_t>(std::min<uint64_t>(cores, (work + grain - 1) / grain));
-}
 #endif
 }
 #ifdef DGL_USE_ASCEND
@@ -163,20 +135,11 @@ void Launch(const CSRMatrix& csr, void* row, void* col, aclrtStream stream) {
   const auto n = csr.indices->shape[0], rows = csr.indptr->shape[0] - 1;
   if (!n || !rows) return;
   const bool id32 = csr.indices->dtype.bits == 32;
-  int64_t ub_bytes = 0;
-  // 204 是 CANN 的每个 Vector Core 可用 UB 容量属性，兼容旧版 ACL 头文件。
-  aclrtGetDeviceInfo(csr.indptr->ctx.device_id, static_cast<aclrtDevAttr>(204),
-                     &ub_bytes);
-  const uint32_t bytes_per_edge = !col ? (id32 ? 4 : 8) : (id32 ? 108 : 88);
-  uint32_t tile = ub_bytes > 32768 ?
-      static_cast<uint32_t>(((ub_bytes * 3 / 4 - 8192) / bytes_per_edge) / 8 * 8) : 128;
-  const uint32_t limit = col ? 1024 : 2048;
-  tile = std::max<uint32_t>(128, std::min(tile, limit));
   auto run = id32 ? aclrtlaunch_csr_to_coo_int32 : aclrtlaunch_csr_to_coo_int64;
   if (col) run = id32 ? aclrtlaunch_csr_to_coo_order_int32 : aclrtlaunch_csr_to_coo_order_int64;
-  CHECK_EQ(run(csr_host::BlockCount(csr.indptr->ctx, n, 256), stream,
+  CHECK_EQ(run(1, stream,
                csr.indptr->data, csr.indices->data, col ? csr.data->data : csr.indices->data,
-               row, col ? col : row, rows, n, tile), ACL_SUCCESS);
+               row, col ? col : row, rows, n), ACL_SUCCESS);
 }
 #endif
 // 按是否需要 EID 重排分配输出，再启动 CSR 展开。
@@ -193,18 +156,18 @@ COOMatrix Convert(const CSRMatrix& csr, bool ordered) {
   NDArray row, col = csr.indices;
   // 重排时两组输出连续分配，但保留各自的对齐起点。
   if (permute) {
-    const int64_t align = csr_host::kPrefixBytes / (dtype.bits / 8);
+    const int64_t align = csr_to_coo_host::kPrefixBytes / (dtype.bits / 8);
     CHECK_LE(n, (std::numeric_limits<int64_t>::max() - 1023) / (2 * (dtype.bits / 8)));
     const int64_t stride = (n + align - 1) / align * align;
-    auto storage = csr_host::NewArray(2 * stride, dtype, ctx);
+    auto storage = csr_to_coo_host::NewArray(2 * stride, dtype, ctx);
     row = storage.CreateView({n}, dtype);
     col = storage.CreateView({n}, dtype, stride * (dtype.bits / 8));
   } else {
-    row = csr_host::NewArray(n, dtype, ctx);
+    row = csr_to_coo_host::NewArray(n, dtype, ctx);
   }
   if (n) {
     // 等待一次完整转换结束，计时和返回值均包含设备写回。
-    auto stream = csr_host::CurrentStream(ctx);
+    auto stream = csr_to_coo_host::CurrentStream(ctx);
     Launch(csr, row->data, permute ? col->data : nullptr, stream);
     CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS);
   }
@@ -233,7 +196,7 @@ at::Tensor ExportBuffer(const NDArray& src) {
   const auto options = at::TensorOptions().dtype(src->dtype.bits == 32 ? at::kInt : at::kLong);
   if (src->ctx.device_type == kDGLCPU && !src->shape[0]) return at::empty({0}, options);
   auto device = c10::Device(c10::DeviceType::PrivateUse1, src->ctx.device_id);
-  return csr_host::NewTensor(src->shape[0], options.device(device), src->dtype.bits / 8, "CSR");
+  return csr_to_coo_host::NewTensor(src->shape[0], options.device(device), src->dtype.bits / 8, "CSR");
 }
 }
 using GraphResult = std::tuple<std::vector<at::Tensor>, int64_t, int64_t>;
@@ -241,10 +204,10 @@ namespace graph_entry {
 // 对应的标准或包装入口调用同一转换过程。
 GraphResult CSRToCOO(int64_t handle, int64_t etype, bool materialize, bool transpose) {
   TORCH_CHECK(handle, "Null DGL graph handle");
-  auto graph = csr_host::GraphOwner(handle);
+  auto graph = csr_to_coo_host::GraphOwner(handle);
   TORCH_CHECK(graph, "Expected a DGL heterograph handle");
   if (graph->Context().device_type != kDGLAscend) return {};
-  auto unit = csr_host::Relation(graph, etype);
+  auto unit = csr_to_coo_host::Relation(graph, etype);
   if (!unit) return {};
   const auto formats = unit->GetCreatedFormats();
   if (!(formats & CSR_CODE) || (formats & COO_CODE) ||
@@ -272,14 +235,14 @@ GraphResult CSRToCOO(int64_t handle, int64_t etype, bool materialize, bool trans
   std::vector<at::Tensor> output;
   output.reserve(arrays.size());
   for (const auto& array : arrays) output.push_back(ExportBuffer(array));
-  auto stream = csr_host::CurrentStream(csr.indptr->ctx);
-  csr_host::StreamFence fence(stream);
+  auto stream = csr_to_coo_host::CurrentStream(csr.indptr->ctx);
+  csr_to_coo_host::StreamFence fence(stream);
   if (!materialize) Launch(csr, output[0].data_ptr(), nullptr, stream);
   for (size_t i = materialize ? 0 : 1; i < arrays.size(); ++i) {
     const auto& src = arrays[i];
     const size_t bytes = src->shape[0] * (src->dtype.bits / 8);
     if (bytes) {
-      CHECK_EQ(aclrtMemcpyAsync(output[i].data_ptr(), bytes, csr_host::Data(src), bytes,
+      CHECK_EQ(aclrtMemcpyAsync(output[i].data_ptr(), bytes, csr_to_coo_host::Data(src), bytes,
                                 ACL_MEMCPY_DEVICE_TO_DEVICE, stream), ACL_SUCCESS);
     }
   }
@@ -306,12 +269,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> CSRToCOO(
   const c10_npu::NPUGuard guard(ptr.device());
   TORCH_CHECK(c10_npu::npuSynchronizeDevice(true), "CSRToCOO producer synchronization failed");
   const bool permute = ordered && ids.numel();
-  auto row = csr_host::NewTensor(n, idx.options(), idx.element_size(), "CSR");
-  auto col = permute ? csr_host::NewTensor(n, idx.options(), idx.element_size(), "CSR") : idx;
+  auto row = csr_to_coo_host::NewTensor(n, idx.options(), idx.element_size(), "CSR");
+  auto col = permute ? csr_to_coo_host::NewTensor(n, idx.options(), idx.element_size(), "CSR") : idx;
   if (n) {
-    CSRMatrix csr(rows, num_cols, csr_host::BorrowVector(ptr), csr_host::BorrowVector(idx),
-                  csr_host::BorrowVector(ids));
-    auto stream = csr_host::CurrentStream(csr.indptr->ctx);
+    CSRMatrix csr(rows, num_cols, csr_to_coo_host::BorrowVector(ptr), csr_to_coo_host::BorrowVector(idx),
+                  csr_to_coo_host::BorrowVector(ids));
+    auto stream = csr_to_coo_host::CurrentStream(csr.indptr->ctx);
     Launch(csr, row.data_ptr(), permute ? col.data_ptr() : nullptr, stream);
     CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS);
   }

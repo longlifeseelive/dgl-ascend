@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <dgl/array.h>
+#include <dmlc/logging.h>
 #include <dgl/runtime/registry.h>
 #include "../array_op.h"
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
@@ -26,11 +27,10 @@ namespace dgl::runtime {
 aclrtStream getCurrentAscendStream();
 }
 #endif
-namespace dgl::aten::impl::csr_host {
+namespace dgl::aten::impl::csr_get_data_host {
 constexpr int64_t kPrefixBytes = 512;
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
-// 把外部内存描述为一维 DGL 数组，实际内存所有权在调用方。
-inline std::unique_ptr<NDArray::Container> VectorContainer(
+std::unique_ptr<NDArray::Container> VectorContainer(
     void* data, int64_t size, DGLDataType dtype, DGLContext ctx) {
   auto c = std::make_unique<NDArray::Container>();
   c->dl_tensor.data = data;
@@ -40,8 +40,7 @@ inline std::unique_ptr<NDArray::Container> VectorContainer(
   c->dl_tensor.shape = new int64_t[1]{size};
   return c;
 }
-// 借用 Torch 张量的数据指针，销毁视图时只释放数组描述。
-inline NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
+NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
   auto c = VectorContainer(tensor.data_ptr(), tensor.numel(),
                            {code, static_cast<uint8_t>(8 * tensor.element_size()), 1},
                            {kDGLAscend, tensor.device().index()});
@@ -51,8 +50,7 @@ inline NDArray BorrowVector(const at::Tensor& tensor, uint8_t code = kDGLInt) {
   };
   return NDArray(c.release());
 }
-// 为输出张量预留对齐前缀，供设备端按对齐单元写回。
-inline at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
+at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
                             int64_t element_bytes, const char* op) {
   const int64_t offset = kPrefixBytes / element_bytes;
   TORCH_CHECK(size <= std::numeric_limits<int64_t>::max() - offset,
@@ -61,22 +59,19 @@ inline at::Tensor NewTensor(int64_t size, const at::TensorOptions& options,
   tensor.unsafeGetTensorImpl()->set_sizes_and_strides(c10::IntArrayRef{size}, {1}, offset);
   return tensor;
 }
-// 判断两组查询能否直接作为同类型的一维 NPU 张量使用。
-inline bool IsQueryPair(const at::Tensor& rows, const at::Tensor& cols) {
+bool IsQueryPair(const at::Tensor& rows, const at::Tensor& cols) {
   return rows.device().type() == c10::DeviceType::PrivateUse1 && cols.device() == rows.device() &&
          rows.dim() == 1 && cols.dim() == 1 && rows.is_contiguous() && cols.is_contiguous() &&
          (rows.scalar_type() == at::kInt || rows.scalar_type() == at::kLong) &&
          cols.scalar_type() == rows.scalar_type();
 }
-// 从图句柄取得 DGL 图对象。
-inline HeteroGraphPtr GraphOwner(int64_t handle) {
+HeteroGraphPtr GraphOwner(int64_t handle) {
   if (!handle) return {};
   const auto* holder = reinterpret_cast<const std::shared_ptr<runtime::Object>*>(
       static_cast<uintptr_t>(handle));
   return std::dynamic_pointer_cast<BaseHeteroGraph>(*holder);
 }
-// 取得指定边类型的关系图，非法类型返回空。
-inline std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
+std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
                                            int64_t etype) {
   if (!graph || etype < 0 || static_cast<uint64_t>(etype) >= graph->NumEdgeTypes()) return {};
   if (auto unit = std::dynamic_pointer_cast<UnitGraph>(graph)) return unit;
@@ -87,8 +82,7 @@ inline std::shared_ptr<UnitGraph> Relation(const HeteroGraphPtr& graph,
   return {};
 }
 #endif
-// 在目标 NPU 分配带对齐前缀的 DGL 数组。
-inline NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
+NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
   const c10::Device device(c10::DeviceType::PrivateUse1, ctx.device_id);
   auto* allocator = c10_npu::NPUCachingAllocator::get();
@@ -112,20 +106,17 @@ inline NDArray NewArray(int64_t size, DGLDataType dtype, DGLContext ctx) {
 #endif
 }
 #ifdef DGL_USE_ASCEND
-// 计算 DGL 数组考虑字节偏移后的设备地址。
-inline void* Data(const NDArray& array) {
+void* Data(const NDArray& array) {
   return array->byte_offset ? static_cast<char*>(array->data) + array->byte_offset : array->data;
 }
-// 确认 CSR 与查询数组处于同一设备。
-inline DGLContext QueryContext(const CSRMatrix& csr, const NDArray& rows, const NDArray& cols) {
+DGLContext QueryContext(const CSRMatrix& csr, const NDArray& rows, const NDArray& cols) {
   const auto ctx = rows->ctx;
   CHECK_EQ(csr.indptr->ctx, ctx);
   CHECK_EQ(csr.indices->ctx, ctx);
   CHECK_EQ(cols->ctx, ctx);
   return ctx;
 }
-// 切换到数据所在设备并使用当前 NPU 流。
-inline aclrtStream CurrentStream(DGLContext ctx) {
+aclrtStream CurrentStream(DGLContext ctx) {
   int32_t device = -1;
   CHECK_EQ(aclrtGetDevice(&device), ACL_SUCCESS);
   if (device != ctx.device_id) {
@@ -133,20 +124,7 @@ inline aclrtStream CurrentStream(DGLContext ctx) {
   }
   return runtime::getCurrentAscendStream();
 }
-// 异常退出时等待未完成的设备工作。
-struct StreamFence {
-  aclrtStream stream;
-  bool pending;
-  explicit StreamFence(aclrtStream s, bool active = true) : stream(s), pending(active) {}
-  ~StreamFence() { if (pending) aclrtSynchronizeStream(stream); }
-  // 成功同步后解除析构时的兜底同步。
-  void Wait() {
-    CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS);
-    pending = false;
-  }
-};
-// 缓存设备向量核数，设备查询失败时采用保守值。
-inline int64_t VectorCores(DGLContext ctx) {
+int64_t VectorCores(DGLContext ctx) {
   static thread_local int device = -1;
   static thread_local int64_t cores = 40;
   if (device != ctx.device_id) {
@@ -158,8 +136,7 @@ inline int64_t VectorCores(DGLContext ctx) {
   }
   return cores;
 }
-// 按工作量和可用向量核数决定启动核数。
-inline uint32_t BlockCount(DGLContext ctx, uint64_t work, uint32_t grain,
+uint32_t BlockCount(DGLContext ctx, uint64_t work, uint32_t grain,
                            uint32_t limit = 4096) {
   const int64_t reported = VectorCores(ctx);
   const uint32_t cores = std::min<int64_t>(limit, reported > 4096 ? 40 : reported);
@@ -196,7 +173,7 @@ NDArray Lookup(
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
   RECORD_FUNCTION("dgl::CSRGetData[Ascend]", std::vector<c10::IValue>());
 #endif
-  const auto ctx = csr_host::QueryContext(csr, rows, cols);
+  const auto ctx = csr_get_data_host::QueryContext(csr, rows, cols);
   CHECK_LE(csr.num_rows, static_cast<int64_t>(UINT32_MAX) - 1);
   const int64_t rowlen = rows->shape[0], collen = cols->shape[0];
   CHECK(rowlen == collen || rowlen == 1 || collen == 1)
@@ -208,18 +185,18 @@ NDArray Lookup(
   }
   if (!out.defined()) {
     // 输出长度取广播后查询数，未命中由 Kernel 写入 EID 或权重填充值。
-    out = csr_host::NewArray(n, return_eids ? csr.indices->dtype : weights->dtype, ctx);
+    out = csr_get_data_host::NewArray(n, return_eids ? csr.indices->dtype : weights->dtype, ctx);
   }
   if (!n) return out;
-  const auto stream = csr_host::CurrentStream(ctx);
+  const auto stream = csr_get_data_host::CurrentStream(ctx);
   uint64_t filler_bits = 0;
   if (return_eids) {
     filler_bits = ~uint64_t(0);
   } else {
     std::memcpy(&filler_bits, &filler, sizeof(DType));
   }
-  const uint32_t cores = csr_host::BlockCount(ctx, n, 64, 64);
-  using csr_host::Data;
+  const uint32_t cores = csr_get_data_host::BlockCount(ctx, n, 64, 64);
+  using csr_get_data_host::Data;
   void* data = CSRHasData(csr) ? Data(csr.data) : Data(csr.indices);
   void* weight_data = return_eids ? Data(csr.indices) : Data(weights);
   constexpr bool id32 = sizeof(IdType) == 4;
@@ -298,9 +275,9 @@ at::Tensor LookupTensorResult(const CSRMatrix& csr, NDArray r, NDArray c,
       ? at::TensorOptions().device(device).dtype(csr.indices->dtype.bits == 32 ? at::kInt : at::kLong)
       : weights.options();
   const int64_t bytes = eids ? csr.indices->dtype.bits / 8 : weights.element_size();
-  auto out = csr_host::NewTensor(n, options.requires_grad(false), bytes, "CSRGetData");
-  auto w = eids ? NDArray() : csr_host::BorrowVector(weights, kDGLFloat);
-  auto target = csr_host::BorrowVector(out, eids ? kDGLInt : kDGLFloat);
+  auto out = csr_get_data_host::NewTensor(n, options.requires_grad(false), bytes, "CSRGetData");
+  auto w = eids ? NDArray() : csr_get_data_host::BorrowVector(weights, kDGLFloat);
+  auto target = csr_get_data_host::BorrowVector(out, eids ? kDGLInt : kDGLFloat);
   auto lookup = [&](auto id) {
     using Id = decltype(id);
     if (eids) {
@@ -323,10 +300,10 @@ at::Tensor CSRGetData(int64_t graph_handle, int64_t etype,
                           const at::Tensor& weights, bool return_eids,
                           double filler) {
   TORCH_CHECK(graph_handle != 0, "Null DGL graph handle");
-  auto graph = csr_host::GraphOwner(graph_handle);
+  auto graph = csr_get_data_host::GraphOwner(graph_handle);
   TORCH_CHECK(graph && etype >= 0 && static_cast<uint64_t>(etype) < graph->NumEdgeTypes(),
               "Invalid DGL graph or edge type");
-  auto unit = csr_host::Relation(graph, etype);
+  auto unit = csr_get_data_host::Relation(graph, etype);
   TORCH_CHECK(unit || std::dynamic_pointer_cast<HeteroGraph>(graph), "Expected a DGL heterograph");
   TORCH_CHECK(unit && (unit->GetCreatedFormats() & CSR_CODE),
               "CSRGetData requires an already materialized CSR");
@@ -350,7 +327,7 @@ at::Tensor CSRGetData(int64_t graph_handle, int64_t etype,
     TORCH_CHECK(!weights.requires_grad(),
                 "This entry is a forward primitive; use DGL CSRMask for autograd");
   }
-  return LookupTensorResult(csr, csr_host::BorrowVector(rows), csr_host::BorrowVector(cols),
+  return LookupTensorResult(csr, csr_get_data_host::BorrowVector(rows), csr_get_data_host::BorrowVector(cols),
                             weights, return_eids, filler);
 }
 }
@@ -359,9 +336,9 @@ namespace try_graph_entry {
 std::optional<at::Tensor> CSRGetData(
     int64_t handle, int64_t etype, const at::Tensor& rows,
     const at::Tensor& cols, const at::Tensor& weights, bool eids, double filler) {
-  if (!csr_host::IsQueryPair(rows, cols)) return {};
-  auto owner = csr_host::GraphOwner(handle);
-  auto unit = csr_host::Relation(owner, etype);
+  if (!csr_get_data_host::IsQueryPair(rows, cols)) return {};
+  auto owner = csr_get_data_host::GraphOwner(handle);
+  auto unit = csr_get_data_host::Relation(owner, etype);
   if (!unit || owner->Context().device_type != kDGLAscend ||
       !(unit->GetCreatedFormats() & CSR_CODE) ||
       !(unit->GetAllowedFormats() & CSR_CODE)) return {};
@@ -370,7 +347,7 @@ std::optional<at::Tensor> CSRGetData(
   if (eids) {
     TORCH_CHECK(csr.indptr->ctx.device_id == rows.device().index(),
                 "CSR and queries must be on the same NPU");
-    return LookupTensorResult(csr, csr_host::BorrowVector(rows), csr_host::BorrowVector(cols),
+    return LookupTensorResult(csr, csr_get_data_host::BorrowVector(rows), csr_get_data_host::BorrowVector(cols),
                               weights, true, filler);
   }
   return graph_entry::CSRGetData(handle, etype, rows, cols, weights, eids, filler);
@@ -383,11 +360,11 @@ std::optional<at::Tensor> TryGraphCSRMask(
       weights.dim() != 1 || !weights.is_contiguous() ||
       (weights.scalar_type() != at::kFloat && weights.scalar_type() != at::kDouble) ||
       (weights.requires_grad() && at::GradMode::is_enabled())) return {};
-  auto a = csr_host::GraphOwner(a_handle), b = csr_host::GraphOwner(b_handle);
+  auto a = csr_get_data_host::GraphOwner(a_handle), b = csr_get_data_host::GraphOwner(b_handle);
   if (!a || !b || a->NumEdgeTypes() != 1 || b->NumEdgeTypes() != 1 ||
       a->Context().device_type != kDGLAscend ||
       b->Context().device_type != kDGLAscend) return {};
-  auto au = csr_host::Relation(a, 0), bu = csr_host::Relation(b, 0);
+  auto au = csr_get_data_host::Relation(a, 0), bu = csr_get_data_host::Relation(b, 0);
   if (!au || !bu || !(au->GetCreatedFormats() & CSR_CODE) ||
       !(bu->GetCreatedFormats() & COO_CODE) ||
       !(au->GetAllowedFormats() & CSR_CODE) ||
