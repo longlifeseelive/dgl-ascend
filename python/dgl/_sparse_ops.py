@@ -971,6 +971,14 @@ def _csrmask(A, A_weights, B):
     B_weights : Tensor
         The output weights.
     """
+    if F.backend_name == "pytorch" and A_weights.device.type == "npu":
+        from .heterograph_index import _try_ascend_csr
+
+        result = _try_ascend_csr(
+            "_try_csr_get_data_mask", A.handle.value, A_weights, B.handle.value
+        )
+        if result is not None:
+            return result
     return F.from_dgl_nd(_CAPI_DGLCSRMask(A, F.to_dgl_nd(A_weights), B))
 
 

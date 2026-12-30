@@ -15,6 +15,26 @@ from .base import dgl_warning, DGLError
 from .graph_index import from_coo
 
 
+def _try_ascend_csr(name, *args):
+    """Dispatch only when the optional torch_npu graph entry is registered."""
+    if F.backend_name != "pytorch" or "torch_npu" not in sys.modules:
+        return None
+    op = getattr(sys.modules["torch"].ops.dgl_ascend, name, None)
+    if op is None:
+        return None
+    try:
+        return op(*args)
+    except RuntimeError as exc:
+        raise DGLError(str(exc)) from exc
+
+
+def _csr_to_coo_npu_graph(graph, etype, materialize, transpose=False):
+    result = _try_ascend_csr(
+        "_csr_to_coo_graph", graph.handle.value, int(etype), materialize, transpose
+    )
+    return result if result and result[0] else None
+
+
 @register_object("graph.HeteroGraph")
 class HeteroGraphIndex(ObjectBase):
     """HeteroGraph index object.
@@ -525,6 +545,12 @@ class HeteroGraphIndex(ObjectBase):
             _CAPI_DGLHeteroSuccessors(self, int(etype), int(v))
         )
 
+    def _try_csr_edge_ids_all(self, etype, u, v):
+        result = _try_ascend_csr(
+            "_try_csr_get_data_and_indices_graph", self.handle.value, int(etype), u, v
+        )
+        return tuple(result) if result else None
+
     def edge_ids_all(self, etype, u, v):
         """Return a triplet of arrays that contains the edge IDs.
 
@@ -573,6 +599,12 @@ class HeteroGraphIndex(ObjectBase):
         Tensor
             The edge ids.
         """
+        if F.backend_name == "pytorch" and u.device.type == "npu":
+            eid = _try_ascend_csr(
+                "_try_csr_eids", self.handle.value, int(etype), u, v
+            )
+            if eid is not None:
+                return eid
         eid = F.from_dgl_nd(
             _CAPI_DGLHeteroEdgeIdsOne(
                 self, int(etype), F.to_dgl_nd(u), F.to_dgl_nd(v)
@@ -693,6 +725,10 @@ class HeteroGraphIndex(ObjectBase):
                 "Expect order to be one of None, 'srcdst', 'eid', "
                 "got {}".format(order)
             )
+        if not order:
+            result = _csr_to_coo_npu_graph(self, etype, False)
+            if result is not None:
+                return tuple(result[0])
         edge_array = _CAPI_DGLHeteroEdges(self, int(etype), order)
         src = F.from_dgl_nd(edge_array(0))
         dst = F.from_dgl_nd(edge_array(1))
@@ -843,6 +879,12 @@ class HeteroGraphIndex(ObjectBase):
                 'Expect bool value for "transpose" arg,'
                 " but got %s." % (type(transpose))
             )
+
+        if fmt == "coo":
+            result = _csr_to_coo_npu_graph(self, etype, True, transpose)
+            if result is not None:
+                tensors, nrows, ncols = result
+                return nrows, ncols, *tensors
 
         rst = _CAPI_DGLHeteroGetAdj(self, int(etype), transpose, fmt)
         srctype, dsttype = self.metagraph.find_edge(etype)

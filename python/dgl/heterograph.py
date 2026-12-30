@@ -3247,6 +3247,16 @@ class DGLGraph(object):
         )
         srctype, _, dsttype = self.to_canonical_etype(etype)
         u = utils.prepare_tensor(self, u, "u")
+        if return_uv and F.backend_name == "pytorch" and u.device.type == "npu":
+            v = utils.prepare_tensor(self, v, "v")
+            # CSR checks each consumed pair before loading its row. Empty
+            # broadcasts still need the original per-input checks below.
+            if u.numel() and v.numel():
+                result = self._graph._try_csr_edge_ids_all(
+                    self.get_etype_id(etype), u, v
+                )
+                if result is not None:
+                    return result
         if F.as_scalar(F.sum(self.has_nodes(u, ntype=srctype), dim=0)) != len(
             u
         ):
